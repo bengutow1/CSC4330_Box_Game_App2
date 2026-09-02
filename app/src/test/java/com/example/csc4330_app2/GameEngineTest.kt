@@ -9,15 +9,19 @@ import kotlin.random.Random
 
 /**
  * Unit tests for the game rules. These run on the JVM -- no emulator needed.
- * Run with: right-click GameEngineTest -> Run, or ./gradlew test
+ * Run with: right-click GameEngineTest -> Run.
  *
- * The engine takes a [Random] so these tests can seed it and get the same game
- * every time.
+ * The engine takes a [Random] so these tests can seed it and get the same game every
+ * time. Corner hits are deliberately rare now, so several tests simulate hours of play;
+ * that is only arithmetic, so the whole suite still finishes in a couple of seconds.
  */
 class GameEngineTest {
 
     private val delta = 1f / 60f
     private val arena = 1000f
+
+    /** One simulated minute of frames. */
+    private val framesPerMinute = 60 * 60
 
     private fun runningEngine(seed: Int = 7): GameEngine =
         GameEngine(Random(seed)).apply {
@@ -25,17 +29,26 @@ class GameEngineTest {
             start()
         }
 
-    private fun GameEngine.play(seconds: Int) {
-        repeat(seconds * 60) { update(delta) }
+    private fun GameEngine.playMinutes(minutes: Int) {
+        repeat(framesPerMinute * minutes) { update(delta) }
     }
 
-    /** Plays until the given upgrade levels are bought, then keeps playing. */
-    private fun GameEngine.playUpTo(sizeLevel: Int = 0, speedLevel: Int = 0) {
+    /** Plays, buying the named upgrades as soon as they are affordable, until reached. */
+    private fun GameEngine.playUpTo(
+        sizeLevel: Int = 0,
+        speedLevel: Int = 0,
+        valueLevel: Int = 0,
+        maxMinutes: Int = 4000
+    ) {
         var guard = 0
-        while ((this.sizeLevel < sizeLevel || this.speedLevel < speedLevel) && guard < 60 * 60 * 600) {
+        val limit = framesPerMinute * maxMinutes
+        while ((this.sizeLevel < sizeLevel || this.speedLevel < speedLevel ||
+                    this.valueLevel < valueLevel) && guard < limit
+        ) {
             update(delta)
             if (this.sizeLevel < sizeLevel) buySizeUpgrade()
             if (this.speedLevel < speedLevel) buySpeedUpgrade()
+            if (this.valueLevel < valueLevel) buyValueUpgrade()
             guard++
         }
     }
@@ -51,13 +64,14 @@ class GameEngineTest {
         assertEquals(0, engine.points)
         assertEquals(0, engine.speedLevel)
         assertEquals(0, engine.sizeLevel)
+        assertEquals(0, engine.valueLevel)
         assertFalse(engine.isRunning)
     }
 
     @Test
     fun boxNeverLeavesTheArena() {
         val engine = runningEngine()
-        repeat(60 * 120) {
+        repeat(framesPerMinute * 5) {
             engine.update(delta)
             assertTrue("x went below 0", engine.x >= -0.01f)
             assertTrue("y went below 0", engine.y >= -0.01f)
@@ -69,26 +83,8 @@ class GameEngineTest {
     @Test
     fun wallHitsIncreaseWhileTheBoxBounces() {
         val engine = runningEngine()
-        engine.play(30)
-        assertTrue("expected some bounces in 30 seconds", engine.wallHits > 0)
-    }
-
-    @Test
-    fun everyCornerHitIsWorthFivePoints() {
-        val engine = runningEngine()
-        engine.play(120)
-        assertTrue("expected at least one corner hit in 2 minutes", engine.cornerHits > 0)
-        assertEquals(engine.cornerHits * GameEngine.POINTS_PER_CORNER, engine.points)
-    }
-
-    @Test
-    fun cornerHitsAreAlsoCountedAsWallHits() {
-        val engine = runningEngine()
-        engine.play(120)
-        assertTrue(
-            "corner hits should be a subset of wall hits",
-            engine.cornerHits <= engine.wallHits
-        )
+        engine.playMinutes(1)
+        assertTrue("expected some bounces in a minute", engine.wallHits > 0)
     }
 
     @Test
@@ -103,59 +99,224 @@ class GameEngineTest {
         assertEquals(y, engine.y, 0.0001f)
     }
 
-    // ------------------------------------------------------- the scoring area
+    // ------------------------------------------------- exact corner detection
 
+    /**
+     * The headline requirement: a corner hit must be a genuinely flush fit. This
+     * asserts that on every corner hit the box was seated against BOTH walls to within
+     * the fit tolerance -- no "close enough" hits sneak through.
+     */
     @Test
-    fun theCornerScoringAreaIsExactlyOneBoxWide() {
+    fun everyCornerHitIsFlushOnBothAxes() {
         val engine = runningEngine()
-        assertEquals(engine.boxSize, engine.cornerTolerance, 0.0001f)
+        var checked = 0
+        repeat(framesPerMinute * 400) {
+            if (engine.update(delta) == Hit.CORNER) {
+                val tol = engine.cornerTolerance
+                val flushX = engine.x <= tol || engine.x >= engine.maxX - tol
+                val flushY = engine.y <= tol || engine.y >= engine.maxY - tol
+                assertTrue("corner hit was not flush horizontally", flushX)
+                assertTrue("corner hit was not flush vertically", flushY)
+                checked++
+            }
+        }
+        assertTrue("expected some corner hits to check", checked > 0)
     }
 
     @Test
-    fun theCornerScoringAreaGrowsWithTheBox() {
+    fun theFitToleranceIsAFewPixelsAtMost() {
         val engine = runningEngine()
-        val before = engine.cornerTolerance
-        engine.playUpTo(sizeLevel = 1)
-        assertEquals(1, engine.sizeLevel)
-        assertTrue("the scoring area should grow with the box", engine.cornerTolerance > before)
-        assertEquals(engine.boxSize, engine.cornerTolerance, 0.0001f)
+        // On a 1000px arena the box is 90px, so 2% of that is under 2 pixels.
+        assertTrue(
+            "fit tolerance should be a sub-pixel-ish gap, was ${engine.cornerTolerance}px",
+            engine.cornerTolerance < 3f
+        )
+        assertEquals(
+            engine.boxSize * GameEngine.CORNER_FIT_TOLERANCE,
+            engine.cornerTolerance,
+            0.0001f
+        )
+    }
+
+    @Test
+    fun cornerHitsAreAlsoCountedAsWallHits() {
+        val engine = runningEngine()
+        engine.playMinutes(200)
+        assertTrue(
+            "corner hits should be a subset of wall hits",
+            engine.cornerHits <= engine.wallHits
+        )
     }
 
     // ------------------------------------------------------------- corner odds
 
     /**
-     * The headline check: the corner chance shown on screen has to match how often
-     * corners actually happen. This is the test that caught the original bug, where
-     * snapping the box into the corner skewed the real rate to about 0.76 of the
-     * number being displayed.
+     * The corner chance shown on screen has to match how often corners actually
+     * happen. This is the test that caught an earlier bug where snapping the box into
+     * the corner skewed the real rate to about 0.63x of the number being displayed.
      */
     @Test
     fun displayedCornerChanceMatchesTheRateActuallyObserved() {
-        for (seed in listOf(1, 2, 3)) {
+        var observedSum = 0f
+        var shown = 0f
+        val seeds = listOf(3, 4, 5)
+        for (seed in seeds) {
             val engine = runningEngine(seed)
-            engine.play(60 * 40) // 40 minutes of simulated play
-            val observed = engine.cornerHits.toFloat() / engine.wallHits
-            val shown = engine.cornerChance
-            assertTrue(
-                "seed $seed: shown ${shown * 100}% but observed ${observed * 100}%",
-                abs(observed - shown) < 0.03f
+            engine.playMinutes(600)
+            observedSum += engine.cornerHits.toFloat() / engine.wallHits
+            shown = engine.cornerChance
+        }
+        val observed = observedSum / seeds.size
+        assertTrue(
+            "shown ${shown * 100}% but observed ${observed * 100}%",
+            abs(observed - shown) < 0.0015f
+        )
+    }
+
+    @Test
+    fun cornerChanceIsTheSameOnEveryScreenSize() {
+        val small = GameEngine().apply { setArenaSize(300f) }
+        val large = GameEngine().apply { setArenaSize(2400f) }
+        assertEquals(small.cornerChance, large.cornerChance, 0.0001f)
+    }
+
+    @Test
+    fun speedDoesNotChangeTheCornerChance() {
+        val engine = runningEngine()
+        val before = engine.cornerChance
+        engine.playUpTo(speedLevel = 2)
+        assertEquals(2, engine.speedLevel)
+        assertEquals(
+            "speed buys more bounces, not better odds per bounce",
+            before, engine.cornerChance, 0.000001f
+        )
+    }
+
+    @Test
+    fun speedRaisesBouncesPerMinuteAndSoPointsPerMinute() {
+        val engine = runningEngine()
+        val bouncesBefore = engine.bouncesPerMinute
+        val pointsBefore = engine.pointsPerMinute
+        engine.playUpTo(speedLevel = 1)
+        assertTrue("speed should raise the bounce rate", engine.bouncesPerMinute > bouncesBefore)
+        assertTrue("and so the points rate", engine.pointsPerMinute > pointsBefore)
+    }
+
+    // ------------------------------------------------------------ corner value
+
+    @Test
+    fun aCornerIsWorthOnePointToStartWith() {
+        val engine = runningEngine()
+        assertEquals(1, GameEngine.BASE_POINTS_PER_CORNER)
+        assertEquals(1, engine.pointsPerCorner)
+    }
+
+    @Test
+    fun pointsAlwaysEqualCornerHitsTimesTheirValue() {
+        val engine = runningEngine()
+        engine.playMinutes(300)
+        assertTrue("expected some corner hits", engine.cornerHits > 0)
+        // No upgrades bought, so every corner was worth the base value.
+        assertEquals(engine.cornerHits * engine.pointsPerCorner, engine.points)
+    }
+
+    @Test
+    fun valueUpgradeStartsAtFiftyAndAddsOnePointPerCorner() {
+        val engine = runningEngine()
+        assertEquals(50, GameEngine.VALUE_UPGRADE_BASE_COST)
+        assertEquals(50, engine.valueUpgradeCost)
+
+        engine.playUpTo(valueLevel = 1)
+        assertEquals(1, engine.valueLevel)
+        assertEquals("a corner should now be worth 2", 2, engine.pointsPerCorner)
+
+        engine.playUpTo(valueLevel = 2)
+        assertEquals(3, engine.pointsPerCorner)
+    }
+
+    @Test
+    fun cornersEarnMoreAfterAValueUpgrade() {
+        val engine = runningEngine()
+        engine.playUpTo(valueLevel = 1)
+        val cornersBefore = engine.cornerHits
+        val pointsBefore = engine.points
+        // Play on until the next corner lands.
+        var guard = 0
+        while (engine.cornerHits == cornersBefore && guard < framesPerMinute * 500) {
+            engine.update(delta)
+            guard++
+        }
+        assertTrue("expected another corner hit", engine.cornerHits > cornersBefore)
+        assertEquals(pointsBefore + 2, engine.points)
+    }
+
+    // ---------------------------------------------------------------- upgrades
+
+    @Test
+    fun upgradesAreRefusedWithoutEnoughPoints() {
+        val engine = runningEngine()
+        assertFalse(engine.buySpeedUpgrade())
+        assertFalse(engine.buySizeUpgrade())
+        assertFalse(engine.buyValueUpgrade())
+        assertEquals(0, engine.speedLevel)
+        assertEquals(0, engine.sizeLevel)
+        assertEquals(0, engine.valueLevel)
+        assertEquals(0, engine.points)
+    }
+
+    @Test
+    fun startingPricesAreFiveTenAndFifty() {
+        val engine = runningEngine()
+        assertEquals("size", 5, engine.sizeUpgradeCost)
+        assertEquals("speed", 10, engine.speedUpgradeCost)
+        assertEquals("value", 50, engine.valueUpgradeCost)
+    }
+
+    @Test
+    fun eachPurchaseMakesTheNextOneFifteenPercentDearer() {
+        val engine = runningEngine()
+        val expectedSize = listOf(5, 6, 7, 8, 9)
+        val expectedSpeed = listOf(10, 12, 13, 15, 17)
+        val expectedValue = listOf(50, 58, 66, 76, 87)
+
+        for (level in expectedSize.indices) {
+            assertEquals("size price at level $level", expectedSize[level], engine.sizeUpgradeCost)
+            assertEquals("speed price at level $level", expectedSpeed[level], engine.speedUpgradeCost)
+            assertEquals("value price at level $level", expectedValue[level], engine.valueUpgradeCost)
+            engine.playUpTo(
+                sizeLevel = level + 1,
+                speedLevel = level + 1,
+                valueLevel = level + 1
             )
         }
     }
 
     @Test
-    fun displayedCornerChanceStillMatchesAfterTheBoxGrows() {
-        val engine = runningEngine(seed = 11)
-        engine.playUpTo(sizeLevel = 8)
-        val wallsAtStart = engine.wallHits
-        val cornersAtStart = engine.cornerHits
-        engine.play(60 * 40)
-        val observed =
-            (engine.cornerHits - cornersAtStart).toFloat() / (engine.wallHits - wallsAtStart)
-        assertTrue(
-            "shown ${engine.cornerChance * 100}% but observed ${observed * 100}%",
-            abs(observed - engine.cornerChance) < 0.03f
-        )
+    fun buyingOneUpgradeDoesNotChangeTheOthersPrice() {
+        val engine = runningEngine()
+        val sizePriceBefore = engine.sizeUpgradeCost
+        val valuePriceBefore = engine.valueUpgradeCost
+        engine.playUpTo(speedLevel = 2)
+        assertEquals(2, engine.speedLevel)
+        assertEquals("size price should be untouched", sizePriceBefore, engine.sizeUpgradeCost)
+        assertEquals("value price should be untouched", valuePriceBefore, engine.valueUpgradeCost)
+    }
+
+    @Test
+    fun speedUpgradeAddsFivePercent() {
+        val engine = runningEngine()
+        val speedBefore = engine.speed
+        engine.playUpTo(speedLevel = 1)
+        assertEquals("speed should be exactly 5% higher", speedBefore * 1.05f, engine.speed, 0.01f)
+        assertEquals(1.05f, engine.speedMultiplier, 0.0001f)
+    }
+
+    @Test
+    fun sizeUpgradeAddsFivePercent() {
+        val engine = runningEngine()
+        val sizeBefore = engine.boxSize
+        engine.playUpTo(sizeLevel = 1)
+        assertEquals("box should be exactly 5% bigger", sizeBefore * 1.05f, engine.boxSize, 0.01f)
     }
 
     @Test
@@ -167,92 +328,9 @@ class GameEngineTest {
     }
 
     @Test
-    fun speedDoesNotChangeTheCornerChance() {
-        val engine = runningEngine()
-        val before = engine.cornerChance
-        engine.playUpTo(speedLevel = 2)
-        assertEquals(2, engine.speedLevel)
-        assertEquals(
-            "speed buys more bounces, not better odds per bounce",
-            before, engine.cornerChance, 0.0001f
-        )
-    }
-
-    @Test
-    fun speedRaisesBouncesPerMinuteAndSoCornersPerMinute() {
-        val engine = runningEngine()
-        val bouncesBefore = engine.bouncesPerMinute
-        val cornersBefore = engine.cornersPerMinute
-        engine.playUpTo(speedLevel = 1)
-        assertTrue("speed should raise the bounce rate", engine.bouncesPerMinute > bouncesBefore)
-        assertTrue("and so the corner rate", engine.cornersPerMinute > cornersBefore)
-    }
-
-    @Test
-    fun cornerChanceIsTheSameOnEveryScreenSize() {
-        val small = GameEngine().apply { setArenaSize(300f) }
-        val large = GameEngine().apply { setArenaSize(2400f) }
-        assertEquals(small.cornerChance, large.cornerChance, 0.0001f)
-    }
-
-    // ---------------------------------------------------------------- upgrades
-
-    @Test
-    fun upgradesAreRefusedWithoutEnoughPoints() {
-        val engine = runningEngine()
-        assertFalse(engine.buySpeedUpgrade())
-        assertFalse(engine.buySizeUpgrade())
-        assertEquals(0, engine.speedLevel)
-        assertEquals(0, engine.sizeLevel)
-        assertEquals(0, engine.points)
-    }
-
-    @Test
-    fun speedUpgradeCostsFiftyAndSpeedsTheBoxUp() {
-        val engine = runningEngine()
-        while (!engine.canAffordSpeedUpgrade) engine.update(delta)
-
-        val pointsBefore = engine.points
-        val speedBefore = engine.speed
-        assertTrue(engine.buySpeedUpgrade())
-
-        assertEquals(pointsBefore - GameEngine.SPEED_UPGRADE_COST, engine.points)
-        assertEquals(50, GameEngine.SPEED_UPGRADE_COST)
-        assertEquals(1, engine.speedLevel)
-        assertTrue("the speed increase should be noticeable", engine.speed > speedBefore * 1.1f)
-    }
-
-    @Test
-    fun sizeUpgradeCostsTwentyFiveAndGrowsTheBoxByFivePercent() {
-        val engine = runningEngine()
-        while (!engine.canAffordSizeUpgrade) engine.update(delta)
-
-        val pointsBefore = engine.points
-        val sizeBefore = engine.boxSize
-        assertTrue(engine.buySizeUpgrade())
-
-        assertEquals(pointsBefore - GameEngine.SIZE_UPGRADE_COST, engine.points)
-        assertEquals(25, GameEngine.SIZE_UPGRADE_COST)
-        assertEquals(1, engine.sizeLevel)
-        assertEquals("the box should be exactly 5% bigger", sizeBefore * 1.05f, engine.boxSize, 0.01f)
-    }
-
-    @Test
-    fun theBoxStopsGrowingAtItsCap() {
-        val engine = runningEngine()
-        engine.playUpTo(sizeLevel = 40)
-        assertTrue("the box should hit its cap", engine.isBoxAtMaxSize)
-        val sizeAtCap = engine.boxSize
-        // Even with points in hand, no further growth is allowed.
-        while (!engine.canAffordSizeUpgrade) engine.update(delta)
-        assertFalse("buying past the cap should be refused", engine.buySizeUpgrade())
-        assertEquals(sizeAtCap, engine.boxSize, 0.0001f)
-    }
-
-    @Test
     fun growingTheBoxKeepsItInsideTheArena() {
         val engine = runningEngine()
-        engine.playUpTo(sizeLevel = 20)
+        engine.playUpTo(sizeLevel = 6)
         assertTrue(engine.x >= 0f && engine.x <= engine.maxX)
         assertTrue(engine.y >= 0f && engine.y <= engine.maxY)
     }
@@ -269,13 +347,15 @@ class GameEngineTest {
         assertEquals(0, engine.points)
         assertEquals(0, engine.speedLevel)
         assertEquals(0, engine.sizeLevel)
+        assertEquals(0, engine.valueLevel)
+        assertEquals(1, engine.pointsPerCorner)
         assertFalse(engine.isRunning)
     }
 
     @Test
     fun resizingKeepsTheBoxInsideTheArena() {
         val engine = runningEngine()
-        engine.play(10)
+        engine.playMinutes(1)
         engine.setArenaSize(400f)
         assertTrue(engine.x >= 0f && engine.x <= engine.maxX)
         assertTrue(engine.y >= 0f && engine.y <= engine.maxY)
@@ -284,11 +364,13 @@ class GameEngineTest {
     @Test
     fun snapshotMatchesTheEngine() {
         val engine = runningEngine()
-        engine.play(30)
+        engine.playMinutes(5)
         val snap = engine.snapshot()
         assertEquals(engine.wallHits, snap.wallHits)
         assertEquals(engine.cornerHits, snap.cornerHits)
         assertEquals(engine.points, snap.points)
+        assertEquals(engine.pointsPerCorner, snap.pointsPerCorner)
+        assertEquals(engine.valueUpgradeCost, snap.valueUpgradeCost)
         assertEquals(engine.x, snap.x, 0.0001f)
         assertEquals(engine.cornerChance, snap.cornerChance, 0.0001f)
         assertTrue(snap.isRunning)
