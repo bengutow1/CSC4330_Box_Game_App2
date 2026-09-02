@@ -33,7 +33,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,7 +45,6 @@ object GameColors {
     val Card = Color(0xFF16213A)
     val ArenaFill = Color(0xFF111A2B)
     val ArenaBorder = Color(0xFF3C4B63)
-    val CornerZone = Color(0x33FFB020)
     val TextPrimary = Color(0xFFF2F5FA)
     val TextSecondary = Color(0xFF93A2BD)
     val AccentBlue = Color(0xFF4DA3FF)
@@ -57,7 +55,7 @@ object GameColors {
 private const val FLASH_SECONDS = 0.22f
 
 /**
- * The whole game screen: score readouts, the arena, and the controls.
+ * The whole game screen: score readouts, the arena, the odds, and the controls.
  *
  * The rules live in [GameEngine], which knows nothing about Compose. This
  * composable drives it one frame at a time with [withFrameNanos] and draws
@@ -73,14 +71,20 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
     var flashAlpha by remember { mutableStateOf(0f) }
     var flashIsCorner by remember { mutableStateOf(false) }
 
-    // Reading these through derivedStateOf means the score Texts only recompose
-    // when a number actually changes, not on all 60 frames per second.
+    // Reading these through derivedStateOf means the readouts only recompose when
+    // a number actually changes, not on all 60 frames per second.
     val wallHits by remember { derivedStateOf { snapshot.wallHits } }
     val cornerHits by remember { derivedStateOf { snapshot.cornerHits } }
     val points by remember { derivedStateOf { snapshot.points } }
-    val speedLevel by remember { derivedStateOf { snapshot.speedLevel } }
+    val cornerChance by remember { derivedStateOf { snapshot.cornerChance } }
+    val cornersPerMinute by remember { derivedStateOf { snapshot.cornersPerMinute } }
     val speedMultiplier by remember { derivedStateOf { snapshot.speedMultiplier } }
-    val canAfford by remember { derivedStateOf { snapshot.canAffordUpgrade } }
+    val sizeMultiplier by remember { derivedStateOf { snapshot.sizeMultiplier } }
+    val canBuySpeed by remember { derivedStateOf { snapshot.canAffordSpeedUpgrade } }
+    val canBuySize by remember {
+        derivedStateOf { snapshot.canAffordSizeUpgrade && !snapshot.isBoxAtMaxSize }
+    }
+    val boxMaxed by remember { derivedStateOf { snapshot.isBoxAtMaxSize } }
 
     // The game loop. Cancelled automatically when `running` flips to false or the
     // screen leaves composition, so nothing keeps ticking in the background.
@@ -124,14 +128,8 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
             fontWeight = FontWeight.Bold,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
-        Text(
-            text = "Land the box flush in a corner to score",
-            color = GameColors.TextSecondary,
-            fontSize = 13.sp,
-            modifier = Modifier.align(Alignment.CenterHorizontally)
-        )
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatCard(
@@ -165,32 +163,52 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(vertical = 14.dp)
+                .padding(vertical = 12.dp)
         )
 
+        // The odds. Corner chance moves when the box grows; corners per minute
+        // moves for that AND for speed, since speed buys more bounces per minute.
         Text(
-            text = "Speed: ${String.format(Locale.US, "%.2f", speedMultiplier)}×  (level $speedLevel)",
+            text = "Corner chance  ${percent(cornerChance)}  per bounce",
+            color = GameColors.AccentGold,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        )
+        Text(
+            text = "Speed ${multiple(speedMultiplier)}  ·  " +
+                    "Box ${percent(sizeMultiplier)}  ·  " +
+                    "≈ ${oneDecimal(cornersPerMinute)} corners/min",
             color = GameColors.TextSecondary,
-            fontSize = 13.sp,
-            textAlign = TextAlign.Center,
+            fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
 
-        Button(
-            onClick = {
-                engine.buySpeedUpgrade()
-                snapshot = engine.snapshot()
-            },
-            enabled = canAfford,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = GameColors.AccentGold,
-                contentColor = Color.Black
-            ),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Buy Speed Boost — ${GameEngine.UPGRADE_COST} pts")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            UpgradeButton(
+                title = "Speed Boost",
+                subtitle = "${GameEngine.SPEED_UPGRADE_COST} pts",
+                container = GameColors.AccentBlue,
+                enabled = canBuySpeed,
+                onClick = {
+                    engine.buySpeedUpgrade()
+                    snapshot = engine.snapshot()
+                },
+                modifier = Modifier.weight(1f)
+            )
+            UpgradeButton(
+                title = if (boxMaxed) "Box Maxed" else "Grow Box +5%",
+                subtitle = if (boxMaxed) "—" else "${GameEngine.SIZE_UPGRADE_COST} pts",
+                container = GameColors.AccentGold,
+                enabled = canBuySize,
+                onClick = {
+                    engine.buySizeUpgrade()
+                    snapshot = engine.snapshot()
+                },
+                modifier = Modifier.weight(1f)
+            )
         }
 
         Spacer(Modifier.height(6.dp))
@@ -203,8 +221,8 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
                     snapshot = engine.snapshot()
                 },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = GameColors.AccentBlue,
-                    contentColor = Color.Black
+                    containerColor = GameColors.Card,
+                    contentColor = GameColors.TextPrimary
                 ),
                 modifier = Modifier.weight(2f)
             ) {
@@ -219,7 +237,7 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
                     snapshot = engine.snapshot()
                 },
                 colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = GameColors.TextPrimary
+                    contentColor = GameColors.TextSecondary
                 ),
                 modifier = Modifier.weight(1f)
             ) {
@@ -228,6 +246,17 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
         }
     }
 }
+
+// ------------------------------------------------------------------ formatting
+
+private fun percent(fraction: Float): String =
+    String.format(Locale.US, "%.1f%%", fraction * 100f)
+
+private fun multiple(value: Float): String = String.format(Locale.US, "%.2f×", value)
+
+private fun oneDecimal(value: Float): String = String.format(Locale.US, "%.1f", value)
+
+// ------------------------------------------------------------------ components
 
 /** One of the three score readouts. */
 @Composable
@@ -248,8 +277,40 @@ private fun StatCard(
     }
 }
 
+/** A two-line shop button: what it does on top, what it costs underneath. */
+@Composable
+private fun UpgradeButton(
+    title: String,
+    subtitle: String,
+    container: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+            horizontal = 8.dp,
+            vertical = 8.dp
+        ),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = container,
+            contentColor = Color.Black,
+            disabledContainerColor = GameColors.Card,
+            disabledContentColor = GameColors.TextSecondary
+        ),
+        modifier = modifier
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(text = title, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Text(text = subtitle, fontSize = 11.sp)
+        }
+    }
+}
+
 /**
- * Draws the square arena, the four corner scoring zones, and the box.
+ * Draws the square arena and the box.
  *
  * The arena is the largest square that fits in whatever space this composable is
  * given, centred inside it, so it works on any screen shape.
@@ -283,24 +344,6 @@ private fun Arena(
                 size = arenaSize,
                 cornerRadius = radius
             )
-
-            // The four scoring zones, so the player can see where a corner counts.
-            val zone = snapshot.cornerTolerance + snapshot.boxSize
-            val zoneSize = Size(zone, zone)
-            val far = arena - zone
-            listOf(
-                Offset(left, top),
-                Offset(left + far, top),
-                Offset(left, top + far),
-                Offset(left + far, top + far)
-            ).forEach { corner ->
-                drawRoundRect(
-                    color = GameColors.CornerZone,
-                    topLeft = corner,
-                    size = zoneSize,
-                    cornerRadius = radius
-                )
-            }
 
             drawRoundRect(
                 color = GameColors.ArenaBorder,

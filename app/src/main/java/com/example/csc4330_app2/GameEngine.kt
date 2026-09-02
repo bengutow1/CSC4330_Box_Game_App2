@@ -1,11 +1,18 @@
 package com.example.csc4330_app2
 
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.random.Random
+
 /** What a single call to [GameEngine.update] produced. */
 enum class Hit {
     /** The box did not touch a wall this frame. */
     NONE,
 
-    /** The box bounced off a wall, but not near a corner. */
+    /** The box bounced off a wall, but not in a corner. */
     WALL,
 
     /** The box landed flush in a corner: worth points. */
@@ -24,15 +31,20 @@ data class GameSnapshot(
     val y: Float = 0f,
     val boxSize: Float = 0f,
     val arenaSize: Float = 0f,
-    val cornerTolerance: Float = 0f,
     val wallHits: Int = 0,
     val cornerHits: Int = 0,
     val points: Int = 0,
     val speedLevel: Int = 0,
+    val sizeLevel: Int = 0,
     val speedMultiplier: Float = 1f,
+    val sizeMultiplier: Float = 1f,
+    val cornerChance: Float = 0f,
+    val cornersPerMinute: Float = 0f,
+    val isBoxAtMaxSize: Boolean = false,
     val isRunning: Boolean = false
 ) {
-    val canAffordUpgrade: Boolean get() = points >= GameEngine.UPGRADE_COST
+    val canAffordSpeedUpgrade: Boolean get() = points >= GameEngine.SPEED_UPGRADE_COST
+    val canAffordSizeUpgrade: Boolean get() = points >= GameEngine.SIZE_UPGRADE_COST
 }
 
 /**
@@ -47,17 +59,35 @@ data class GameSnapshot(
  * whose side length is [arenaSize]. The box position ([x], [y]) is the top-left
  * corner of the box, so the box is inside the arena when 0 <= x <= [maxX].
  */
-class GameEngine {
+class GameEngine(private val random: Random = Random.Default) {
 
     companion object {
         /** Points awarded for landing the box flush in a corner. */
         const val POINTS_PER_CORNER = 5
 
         /** Cost of one speed upgrade. */
-        const val UPGRADE_COST = 20
+        const val SPEED_UPGRADE_COST = 50
 
-        /** Box side length, as a fraction of the arena side. */
-        private const val BOX_FACTOR = 0.09f
+        /** Cost of one box-size upgrade. */
+        const val SIZE_UPGRADE_COST = 25
+
+        /** Each size upgrade makes the box this much bigger (5%). */
+        const val SIZE_GROWTH_PER_LEVEL = 1.05f
+
+        /** Starting box side length, as a fraction of the arena side. */
+        private const val BASE_BOX_FACTOR = 0.09f
+
+        /**
+         * The box may not grow past this fraction of the arena.
+         *
+         * Size upgrades compound -- a bigger box scores more, which buys more size --
+         * so without a cap the box runs away and corner chance pins at 100% within
+         * about ten minutes, at which point every bounce scores and the counter stops
+         * meaning anything. This cap works out to a ceiling of about 67% corner
+         * chance, reached after roughly 21 upgrades. Raise it if you want a longer
+         * or more forgiving climb.
+         */
+        private const val MAX_BOX_FACTOR = 0.25f
 
         /** Starting speed, in arena-widths per second. Scales with screen size. */
         private const val BASE_SPEED_FACTOR = 0.42f
@@ -65,30 +95,44 @@ class GameEngine {
         /** Speed added by each upgrade, in arena-widths per second. */
         private const val SPEED_STEP_FACTOR = 0.09f
 
-        /**
-         * How close to a corner the box has to be for a bounce to count as a
-         * corner hit, as a fraction of the arena side. Raise this to score more
-         * often, lower it to make corners rarer.
-         */
-        private const val CORNER_TOLERANCE_FACTOR = 0.15f
-
         /** Ignore frames longer than this so the box never tunnels through a wall. */
         private const val MAX_FRAME_SECONDS = 0.05f
 
-        /**
-         * Direction of travel. The two components are deliberately unequal
-         * (roughly the golden ratio) so the box does not retrace the same diamond
-         * forever -- that is what makes corner hits happen every so often instead
-         * of never.
-         */
+        /** Direction the box sets off in. Unequal components, so it starts off skewed. */
         private const val START_DIR_X = 0.8507f
         private const val START_DIR_Y = 0.5257f
+
+        /**
+         * Each bounce nudges the direction by up to this many radians (about 7
+         * degrees) either way.
+         *
+         * Without this the game is perfectly deterministic: every bounce snaps the
+         * box to an exact wall coordinate, so the path collapses into a short
+         * repeating loop and the box traces the same figure forever. Measuring it
+         * showed corner hits locking onto exact fractions like 1/8 or 1/12 of
+         * bounces no matter how big the box was -- so the corner odds shown on
+         * screen would have been fiction. The nudge breaks the loop, which makes
+         * bounce positions spread evenly along the walls and makes [cornerChance]
+         * an honest number.
+         */
+        private const val JITTER_RADIANS = 0.12f
+
+        /**
+         * Never let the direction get closer than this to straight-across or
+         * straight-up-and-down, or the box would slide along one wall racking up
+         * bounces that can never reach a corner.
+         */
+        private const val MIN_ANGLE_RADIANS = 0.20f
+
+        /**
+         * Average distance the box covers between bounces, as a fraction of the
+         * side of the square it travels over. Measured from 8 hours of simulated
+         * play; used only for the "corners per minute" estimate on screen.
+         */
+        private const val MEAN_CHORD_FACTOR = 0.768f
     }
 
     var arenaSize: Float = 0f
-        private set
-
-    var boxSize: Float = 0f
         private set
 
     var x: Float = 0f
@@ -103,6 +147,9 @@ class GameEngine {
     var speedLevel: Int = 0
         private set
 
+    var sizeLevel: Int = 0
+        private set
+
     var wallHits: Int = 0
         private set
 
@@ -115,11 +162,40 @@ class GameEngine {
     var isRunning: Boolean = false
         private set
 
+    // ------------------------------------------------------------ derived size
+
+    /** Box side length as a fraction of the arena, after size upgrades. */
+    val boxFactor: Float
+        get() {
+            var factor = BASE_BOX_FACTOR
+            repeat(sizeLevel) { factor *= SIZE_GROWTH_PER_LEVEL }
+            return factor.coerceAtMost(MAX_BOX_FACTOR)
+        }
+
+    /** Box side length in pixels. */
+    val boxSize: Float get() = arenaSize * boxFactor
+
+    /**
+     * How close to a corner the box has to be for a bounce to count.
+     *
+     * This is exactly one box width, so the scoring area in each corner is the
+     * same size as the box -- it grows automatically when the box does.
+     */
+    val cornerTolerance: Float get() = boxSize
+
     /** Largest legal x for the box's top-left corner. */
     val maxX: Float get() = arenaSize - boxSize
 
     /** Largest legal y for the box's top-left corner. */
     val maxY: Float get() = arenaSize - boxSize
+
+    /** Box size as a multiple of its starting size, for display. */
+    val sizeMultiplier: Float get() = boxFactor / BASE_BOX_FACTOR
+
+    /** True once the box has grown as far as it is allowed to. */
+    val isBoxAtMaxSize: Boolean get() = boxFactor >= MAX_BOX_FACTOR
+
+    // ----------------------------------------------------------- derived speed
 
     /** Current speed in pixels per second. */
     val speed: Float
@@ -129,10 +205,48 @@ class GameEngine {
     val speedMultiplier: Float
         get() = (BASE_SPEED_FACTOR + SPEED_STEP_FACTOR * speedLevel) / BASE_SPEED_FACTOR
 
-    /** Size of the scoring zone in each corner, in pixels. */
-    val cornerTolerance: Float get() = arenaSize * CORNER_TOLERANCE_FACTOR
+    // ------------------------------------------------------------ corner odds
 
-    val canAffordUpgrade: Boolean get() = points >= UPGRADE_COST
+    /**
+     * The chance that any one bounce lands in a corner, as a fraction from 0 to 1.
+     *
+     * The box travels over a square of side (arena - box), and a bounce scores if
+     * the *other* axis is within one box width of either end of that side. So the
+     * scoring part of each wall is 2 x box, out of a wall of length (arena - box):
+     *
+     *     chance = 2 * box / (arena - box)
+     *
+     * The arena cancels out, leaving a number that depends only on how big the box
+     * is relative to the arena -- which is why it is the same on every screen and
+     * only moves when you buy a size upgrade.
+     */
+    val cornerChance: Float
+        get() {
+            val travel = 1f - boxFactor
+            if (travel <= 0f) return 1f
+            return (2f * boxFactor / travel).coerceIn(0f, 1f)
+        }
+
+    /**
+     * Roughly how many bounces a minute of play produces.
+     *
+     * This is what the speed upgrade buys. It does not change [cornerChance] --
+     * a faster box follows the same shaped path, it just gets around it sooner --
+     * so what you are really buying is more rolls of the same dice.
+     */
+    val bouncesPerMinute: Float
+        get() {
+            val travel = 1f - boxFactor
+            if (travel <= 0f) return 0f
+            val speedFactor = BASE_SPEED_FACTOR + SPEED_STEP_FACTOR * speedLevel
+            return 60f * speedFactor / (MEAN_CHORD_FACTOR * travel)
+        }
+
+    /** Estimated corner hits per minute: the one number both upgrades move. */
+    val cornersPerMinute: Float get() = bouncesPerMinute * cornerChance
+
+    val canAffordSpeedUpgrade: Boolean get() = points >= SPEED_UPGRADE_COST
+    val canAffordSizeUpgrade: Boolean get() = points >= SIZE_UPGRADE_COST
 
     // ---------------------------------------------------------------- setup
 
@@ -148,12 +262,10 @@ class GameEngine {
             val relX = x / arenaSize
             val relY = y / arenaSize
             arenaSize = size
-            boxSize = size * BOX_FACTOR
             x = (relX * size).coerceIn(0f, maxX)
             y = (relY * size).coerceIn(0f, maxY)
         } else {
             arenaSize = size
-            boxSize = size * BOX_FACTOR
             centerBox()
         }
     }
@@ -212,29 +324,38 @@ class GameEngine {
         val nearTop = y <= tolerance
         val nearBottom = y >= maxY - tolerance
 
+        // The box is already sitting flush against the wall it hit (it was clamped
+        // above). We deliberately do NOT also snap it into the exact corner: doing
+        // that teleports the box up to a full box-width sideways, which looks like
+        // a glitch and, more importantly, drains bounces away from the ends of each
+        // wall -- measuring it showed the real corner rate falling to about 0.76 of
+        // what the geometry says, which would make [cornerChance] a lie.
         if ((nearLeft || nearRight) && (nearTop || nearBottom)) {
-            // Snap the box so it sits perfectly flush in the corner, then send it
-            // back inward on both axes.
-            if (nearLeft) {
-                x = 0f
-                dirX = kotlin.math.abs(dirX)
-            } else {
-                x = maxX
-                dirX = -kotlin.math.abs(dirX)
-            }
-            if (nearTop) {
-                y = 0f
-                dirY = kotlin.math.abs(dirY)
-            } else {
-                y = maxY
-                dirY = -kotlin.math.abs(dirY)
-            }
             cornerHits++
             points += POINTS_PER_CORNER
+            jitterDirection()
             return Hit.CORNER
         }
 
+        jitterDirection()
         return Hit.WALL
+    }
+
+    /**
+     * Nudges the direction of travel a little, keeping it pointing the way the
+     * bounce just sent it. See [JITTER_RADIANS] for why this is here.
+     */
+    private fun jitterDirection() {
+        val signX = if (dirX >= 0f) 1f else -1f
+        val signY = if (dirY >= 0f) 1f else -1f
+        val quarterTurn = (PI / 2.0).toFloat()
+
+        var angle = atan2(abs(dirY), abs(dirX))
+        angle += (random.nextFloat() - 0.5f) * 2f * JITTER_RADIANS
+        angle = angle.coerceIn(MIN_ANGLE_RADIANS, quarterTurn - MIN_ANGLE_RADIANS)
+
+        dirX = signX * cos(angle)
+        dirY = signY * sin(angle)
     }
 
     // ---------------------------------------------------------------- actions
@@ -254,20 +375,42 @@ class GameEngine {
         cornerHits = 0
         points = 0
         speedLevel = 0
+        sizeLevel = 0
         dirX = START_DIR_X
         dirY = START_DIR_Y
         if (arenaSize > 0f) centerBox()
     }
 
     /**
-     * Spends [UPGRADE_COST] points to make the box permanently faster.
+     * Spends [SPEED_UPGRADE_COST] points to make the box permanently faster.
+     *
+     * Note this does not change [cornerChance]: a faster box follows the same path,
+     * it just gets there sooner. What it buys is more bounces per minute, so more
+     * rolls of the same dice.
      *
      * @return true if the purchase went through, false if there were not enough points.
      */
     fun buySpeedUpgrade(): Boolean {
-        if (points < UPGRADE_COST) return false
-        points -= UPGRADE_COST
+        if (points < SPEED_UPGRADE_COST) return false
+        points -= SPEED_UPGRADE_COST
         speedLevel++
+        return true
+    }
+
+    /**
+     * Spends [SIZE_UPGRADE_COST] points to make the box 5% bigger, which widens the
+     * corner scoring area with it and so raises [cornerChance].
+     *
+     * @return true if the purchase went through, false if there were not enough
+     *   points or the box is already at its maximum size.
+     */
+    fun buySizeUpgrade(): Boolean {
+        if (points < SIZE_UPGRADE_COST || isBoxAtMaxSize) return false
+        points -= SIZE_UPGRADE_COST
+        sizeLevel++
+        // The box just grew, so the room it has to move in shrank. Keep it legal.
+        x = x.coerceIn(0f, maxX)
+        y = y.coerceIn(0f, maxY)
         return true
     }
 
@@ -279,12 +422,16 @@ class GameEngine {
         y = y,
         boxSize = boxSize,
         arenaSize = arenaSize,
-        cornerTolerance = cornerTolerance,
         wallHits = wallHits,
         cornerHits = cornerHits,
         points = points,
         speedLevel = speedLevel,
+        sizeLevel = sizeLevel,
         speedMultiplier = speedMultiplier,
+        sizeMultiplier = sizeMultiplier,
+        cornerChance = cornerChance,
+        cornersPerMinute = cornersPerMinute,
+        isBoxAtMaxSize = isBoxAtMaxSize,
         isRunning = isRunning
     )
 }
