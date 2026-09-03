@@ -81,17 +81,17 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
     val cornersPerMinute by remember { derivedStateOf { snapshot.cornersPerMinute } }
     val pointsPerMinute by remember { derivedStateOf { snapshot.pointsPerMinute } }
     val pointsPerCorner by remember { derivedStateOf { snapshot.pointsPerCorner } }
+    val pointsPerWallHit by remember { derivedStateOf { snapshot.pointsPerWallHit } }
     val speedMultiplier by remember { derivedStateOf { snapshot.speedMultiplier } }
-    val sizeMultiplier by remember { derivedStateOf { snapshot.sizeMultiplier } }
+    val cornerMultiplier by remember { derivedStateOf { snapshot.cornerMultiplier } }
+    val prestigeLevel by remember { derivedStateOf { snapshot.prestigeLevel } }
+    val boxCount by remember { derivedStateOf { snapshot.boxes.size } }
     val speedCost by remember { derivedStateOf { snapshot.speedUpgradeCost } }
-    val sizeCost by remember { derivedStateOf { snapshot.sizeUpgradeCost } }
-    val valueCost by remember { derivedStateOf { snapshot.valueUpgradeCost } }
+    val cornerMultCost by remember { derivedStateOf { snapshot.cornerMultiplierUpgradeCost } }
+    val prestigeCost by remember { derivedStateOf { snapshot.prestigeCost } }
     val canBuySpeed by remember { derivedStateOf { snapshot.canAffordSpeedUpgrade } }
-    val canBuyValue by remember { derivedStateOf { snapshot.canAffordValueUpgrade } }
-    val canBuySize by remember {
-        derivedStateOf { snapshot.canAffordSizeUpgrade && !snapshot.isBoxAtMaxSize }
-    }
-    val boxMaxed by remember { derivedStateOf { snapshot.isBoxAtMaxSize } }
+    val canBuyCornerMult by remember { derivedStateOf { snapshot.canAffordCornerMultiplierUpgrade } }
+    val canBuyPrestige by remember { derivedStateOf { snapshot.canAffordPrestige } }
 
     // The game loop. Cancelled automatically when `running` flips to false or the
     // screen leaves composition, so nothing keeps ticking in the background.
@@ -163,8 +163,9 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
                 .padding(vertical = 12.dp)
         )
 
-        // The odds. Corner chance moves when the box grows; points/min moves for that
-        // AND for speed AND for corner value, so every upgrade shifts something.
+        // The odds. Corner chance is fixed (the box never changes size); points/min
+        // moves for speed, the corner multiplier, AND box count, so every upgrade --
+        // prestige included -- shifts something.
         Text(
             text = "Corner chance  ${twoDecimalPercent(cornerChance)}  per bounce",
             color = GameColors.AccentGold,
@@ -173,8 +174,15 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
         Text(
-            text = "Speed ${multiple(speedMultiplier)}  ·  Box ${wholePercent(sizeMultiplier)}" +
-                    "  ·  $pointsPerCorner ${if (pointsPerCorner == 1) "pt" else "pts"}/corner",
+            text = "Speed ${multiple(speedMultiplier)}  ·  Corner ${multiple(cornerMultiplier)}" +
+                    "  ·  $boxCount ${if (boxCount == 1) "box" else "boxes"}",
+            color = GameColors.TextSecondary,
+            fontSize = 12.sp,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        )
+        Text(
+            text = "$pointsPerWallHit pt/wall  ·  $pointsPerCorner pts/corner" +
+                    if (prestigeLevel > 0) "  ·  Prestige $prestigeLevel" else "",
             color = GameColors.TextSecondary,
             fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)
@@ -202,23 +210,23 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
                 modifier = Modifier.weight(1f)
             )
             UpgradeButton(
-                title = if (boxMaxed) "Size max" else "Size +",
-                subtitle = if (boxMaxed) "—" else "$sizeCost pts",
+                title = "Corner +10%",
+                subtitle = "$cornerMultCost pts",
                 container = GameColors.AccentGold,
-                enabled = canBuySize,
+                enabled = canBuyCornerMult,
                 onClick = {
-                    engine.buySizeUpgrade()
+                    engine.buyCornerMultiplierUpgrade()
                     snapshot = engine.snapshot()
                 },
                 modifier = Modifier.weight(1f)
             )
             UpgradeButton(
-                title = "Value +5",
-                subtitle = "$valueCost pts",
+                title = "Prestige",
+                subtitle = "$prestigeCost pts",
                 container = GameColors.AccentGreen,
-                enabled = canBuyValue,
+                enabled = canBuyPrestige,
                 onClick = {
-                    engine.buyValueUpgrade()
+                    engine.buyPrestige()
                     snapshot = engine.snapshot()
                 },
                 modifier = Modifier.weight(1f)
@@ -265,9 +273,6 @@ fun BoxGameScreen(modifier: Modifier = Modifier) {
 
 private fun twoDecimalPercent(fraction: Float): String =
     String.format(Locale.US, "%.2f%%", fraction * 100f)
-
-private fun wholePercent(fraction: Float): String =
-    String.format(Locale.US, "%.0f%%", fraction * 100f)
 
 private fun multiple(value: Float): String = String.format(Locale.US, "%.2f×", value)
 
@@ -373,14 +378,17 @@ private fun Arena(
                 )
             }
 
-            // The box itself: a plain square, no rounding, so it seats cleanly into a
+            // Every box: a plain square, no rounding, so it seats cleanly into a
             // 90-degree corner.
             val cornerGlow = flashIsCorner && flashAlpha > 0f
-            drawRect(
-                color = if (cornerGlow) GameColors.AccentGold else GameColors.AccentBlue,
-                topLeft = Offset(left + snapshot.x, top + snapshot.y),
-                size = Size(snapshot.boxSize, snapshot.boxSize)
-            )
+            val boxSize = Size(snapshot.boxSize, snapshot.boxSize)
+            for (box in snapshot.boxes) {
+                drawRect(
+                    color = if (cornerGlow) GameColors.AccentGold else GameColors.AccentBlue,
+                    topLeft = Offset(left + box.x, top + box.y),
+                    size = boxSize
+                )
+            }
         }
     }
 }
